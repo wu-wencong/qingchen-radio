@@ -1,0 +1,279 @@
+import Foundation
+import AVFoundation
+import MediaPlayer
+import Combine
+import ServiceManagement
+import SwiftUI
+import AppKit
+
+// MARK: - 电台数据（实测地址，2026-12-03 验证可用）
+struct Station: Identifiable, Equatable {
+    let id: Int
+    let name: String
+    let sub: String
+    let url: String
+    let spec: String
+
+    static let all: [Station] = [
+        Station(id: 0, name: "清晨音乐台", sub: "蜻蜓 HLS · AAC 原生", url: "https://ls.qingting.fm/live/4915.m3u8", spec: "AAC-LC 64k / 24kHz"),
+        Station(id: 1, name: "891 线上音乐台", sub: "AAC 直推 · 原生解码", url: "https://live.fm891.net/192k.aac", spec: "AAC-LC 132k / 48kHz"),
+        Station(id: 2, name: "犀牛 FM99.9", sub: "喜马拉雅 HLS · 原生解码", url: "https://live.xmcdn.com/live/2572/64.m3u8", spec: "AAC 64k / 22kHz"),
+    ]
+}
+
+// MARK: - 播放引擎
+@MainActor
+final class RadioEngine: ObservableObject {
+    @Published var stations: [Station] = Station.all
+    @Published var currentIndex: Int = UserDefaults.standard.integer(forKey: "stationIndex") {
+        didSet { UserDefaults.standard.set(currentIndex, forKey: "stationIndex") }
+    }
+    @Published var isPlaying = false
+    @Published var isBuffering = false
+    @Published var statusText = "准备就绪"
+    @Published var volume: Double = UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.85 {
+        didSet {
+            UserDefaults.standard.set(volume, forKey: "volume")
+            player?.volume = Float(volume)
+        }
+    }
+    @Published var launchAtLogin = false
+
+    private var player: AVPlayer?
+    private var statusObserver: NSKeyValueObservation?
+    private var timeControlObserver: NSKeyValueObservation?
+    private var retryWork: DispatchWorkItem?
+    private var stallWork: DispatchWorkItem?
+    private var retryCount = 0
+    private var wakeObserver: NSObjectProtocol?
+
+    var current: Station {
+        let i = min(max(currentIndex, 0), stations.count - 1)
+        return stations[i]
+    }
+
+    init() {
+        // 防止记忆的台索引越界
+        if currentIndex < 0 || currentIndex >= stations.count { currentIndex = 0 }
+        setupRemoteCommands()
+        setupWakeObserver()
+        refreshLaunchStatus()
+    }
+
+    deinit {
+        retryWork?.cancel()
+        stallWork?.cancel()
+        if let o = wakeObserver { NotificationCenter.default.removeObserver(o) }
+    }
+
+    // MARK: - 播放控制
+    func toggle() { isPlaying ? pause() : play() }
+
+    func play() {
+        connect(to: current)
+    }
+
+    func pause() {
+        cancelRetry()
+        player?.pause()
+        isPlaying = false
+        isBuffering = false
+        statusText = "已暂停"
+        updateNowPlaying(rate: 0)
+    }
+
+    func select(_ index: Int) {
+        guard index != currentIndex else { return }
+        currentIndex = index
+        if isPlaying { connect(to: current) } else { statusText = "已选择 \(current.name)" }
+    }
+
+    private func connect(to station: Station) {
+        cancelRetry()
+        teardownPlayer()
+
+        guard let url = URL(string: station.url) else {
+            statusText = "地址无效"
+            return
+        }
+
+        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: item)
+        p.volume = Float(volume)
+        p.automaticallyWaitsToMinimizeStalling = true
+        player = p
+
+        observe(player: p, item: item)
+        p.play()
+        isPlaying = true
+        isBuffering = true
+        statusText = "连接中… \(station.name)"
+        updateNowPlaying(rate: 1)
+    }
+
+    private func teardownPlayer() {
+        statusObserver?.invalidate(); statusObserver = nil
+        timeControlObserver?.invalidate(); timeControlObserver = nil
+        player?.pause()
+        player = nil
+    }
+
+    private func observe(player p: AVPlayer, item: AVPlayerItem) {
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player === p else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.retryCount = 0
+                    self.isBuffering = false
+                    self.statusText = "正在播放 · \(self.current.spec)"
+                    self.updateNowPlaying(rate: 1)
+                case .failed:
+                    self.isBuffering = false
+                    self.statusText = "连接失败，重试中…"
+                    self.scheduleRetry()
+                default:
+                    break
+                }
+            }
+        }
+
+        timeControlObserver = p.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] p, _ in
+            Task { @MainActor in
+                guard let self, self.player === p else { return }
+                switch p.timeControlStatus {
+                case .playing:
+                    self.isBuffering = false
+                    self.isPlaying = true
+                    self.statusText = "正在播放 · \(self.current.spec)"
+                    self.updateNowPlaying(rate: 1)
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isBuffering = true
+                    self.statusText = "缓冲中…"
+                    self.scheduleStallCheck()
+                case .paused:
+                    self.isBuffering = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: - 重试：指数退避，最多 5 次
+    private func scheduleRetry() {
+        retryWork?.cancel()
+        guard retryCount < 5 else {
+            statusText = "连不上，点播放键重试"
+            return
+        }
+        retryCount += 1
+        let delay = Double(min(2 * retryCount, 10))
+        statusText = "重连中（\(retryCount)/5）…"
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isPlaying else { return }
+                self.connect(to: self.current)
+            }
+        }
+        retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    // 直播卡住 12 秒无进展则重连
+    private func scheduleStallCheck() {
+        stallWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isPlaying, self.isBuffering else { return }
+                self.statusText = "卡住了，重连中…"
+                self.connect(to: self.current)
+            }
+        }
+        stallWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
+    }
+
+    private func cancelRetry() {
+        retryWork?.cancel(); retryWork = nil
+        stallWork?.cancel(); stallWork = nil
+    }
+
+    // MARK: - 系统媒体键 / 锁屏信息
+    private func setupRemoteCommands() {
+        let cc = MPRemoteCommandCenter.shared()
+        cc.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.play() }
+            return .success
+        }
+        cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.toggle() }
+            return .success
+        }
+        cc.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.select(((self?.currentIndex ?? 0) + 1) % Station.all.count) }
+            return .success
+        }
+        cc.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.select(((self?.currentIndex ?? 0) - 1 + Station.all.count) % Station.all.count) }
+            return .success
+        }
+    }
+
+    private func updateNowPlaying(rate: Double) {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: current.name,
+            MPMediaItemPropertyArtist: "私人电台",
+            MPMediaItemPropertyAlbumTitle: current.spec,
+            MPNowPlayingInfoPropertyPlaybackRate: NSNumber(value: rate),
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: NSNumber(value: 1.0),
+        ]
+        if let art = NSImage(named: "AppIcon") {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: art.size) { _ in art }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    // MARK: - 睡眠唤醒后自动重连
+    private func setupWakeObserver() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isPlaying else { return }
+                self.connect(to: self.current)
+            }
+        }
+    }
+
+    // MARK: - 开机自播
+    func refreshLaunchStatus() {
+        if #available(macOS 13.0, *) {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        } else {
+            launchAtLogin = false
+        }
+    }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        guard #available(macOS 13.0, *) else {
+            statusText = "需要 macOS 13 或更新"
+            return
+        }
+        do {
+            if on { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            launchAtLogin = on
+            // 登录项启动 App 时自动开播
+            UserDefaults.standard.set(on, forKey: "autoplayOnLaunch")
+            statusText = on ? "已开启开机自播" : "已关闭开机自播"
+        } catch {
+            statusText = "开机自播设置失败：\(error.localizedDescription)"
+            refreshLaunchStatus()
+        }
+    }
+}
