@@ -1,0 +1,29 @@
+name: Build 私人电台 Mac App
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Build .app
+        run: bash build.sh
+
+      - name: Zip .app
+        run: ditto -c -k --sequesterRsrc --keepParent "私人电台.app" "私人电台-Mac.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 私人电台-Mac
+          path: 私人电台-Mac.zip
+          if-no-files-found: error
+          retention-days: 30
