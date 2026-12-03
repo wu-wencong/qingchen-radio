@@ -6,18 +6,35 @@ import ServiceManagement
 import SwiftUI
 import AppKit
 
-// MARK: - 电台数据（实测地址，2026-12-03 验证可用）
+// MARK: - 音源（车机 3.4 实测清单，2026-12-03）
+struct Source: Identifiable, Equatable {
+    let id = UUID()
+    let name: String
+    let url: String
+    let spec: String
+}
+
 struct Station: Identifiable, Equatable {
     let id: Int
     let name: String
     let sub: String
-    let url: String
-    let spec: String
+    let sources: [Source]
 
     static let all: [Station] = [
-        Station(id: 0, name: "清晨音乐台", sub: "蜻蜓 HLS · AAC 原生", url: "https://ls.qingting.fm/live/4915.m3u8", spec: "AAC-LC 64k / 24kHz"),
-        Station(id: 1, name: "891 线上音乐台", sub: "AAC 直推 · 原生解码", url: "https://live.fm891.net/192k.aac", spec: "AAC-LC 132k / 48kHz"),
-        Station(id: 2, name: "犀牛 FM99.9", sub: "喜马拉雅 HLS · 原生解码", url: "https://live.xmcdn.com/live/2572/64.m3u8", spec: "AAC 64k / 22kHz"),
+        Station(id: 0, name: "清晨音乐台", sub: "晨间轻音乐", sources: [
+            Source(name: "蜻蜓 HLS", url: "https://ls.qingting.fm/live/4915.m3u8", spec: "原线路 · HE-AAC 65k → 48kHz"),
+            Source(name: "蜻蜓 MP3 直推", url: "https://lhttp.qingting.fm/live/4915/64k.mp3", spec: "MP3 64k / 48kHz · 无 SBR"),
+            Source(name: "喜马拉雅 AAC", url: "https://live.xmcdn.com/live/1011/64.m3u8", spec: "另一路 · HE-AAC 65k → 44.1kHz"),
+            Source(name: "喜马拉雅 TS", url: "https://live.ximalaya.com/radio-first-page-app/live/1011/64.m3u8?transcode=ts", spec: "封装不同 · HE-AAC 65k → 44.1kHz"),
+            Source(name: "蜻蜓 HLS (TS)", url: "https://ls.qingting.fm/live/4915/64k.m3u8", spec: "另一种分片 · HE-AAC 69k → 48kHz"),
+        ]),
+        Station(id: 1, name: "891 线上音乐台", sub: "华语流行", sources: [
+            Source(name: "fm891 主线路", url: "https://live.fm891.net/192k.aac", spec: "唯一线路 · AAC-LC 132k / 48kHz"),
+        ]),
+        Station(id: 2, name: "FM99.9 犀牛音乐", sub: "石家庄鹿泉", sources: [
+            Source(name: "喜马拉雅 AAC", url: "https://live.xmcdn.com/live/2572/64.m3u8", spec: "原线路 · HE-AAC 65k → 44.1kHz"),
+            Source(name: "喜马拉雅 TS", url: "https://live.ximalaya.com/radio-first-page-app/live/2572/64.m3u8?transcode=ts", spec: "封装不同 · HE-AAC 74k → 44.1kHz"),
+        ]),
     ]
 }
 
@@ -28,6 +45,10 @@ final class RadioEngine: ObservableObject {
     @Published var currentIndex: Int = UserDefaults.standard.integer(forKey: "stationIndex") {
         didSet { UserDefaults.standard.set(currentIndex, forKey: "stationIndex") }
     }
+    @Published var sourceIndices: [Int] = {
+        let n = Station.all.count
+        return (0..<n).map { UserDefaults.standard.integer(forKey: "source_index_\($0)") }
+    }()
     @Published var isPlaying = false
     @Published var isBuffering = false
     @Published var statusText = "准备就绪"
@@ -52,9 +73,23 @@ final class RadioEngine: ObservableObject {
         return stations[i]
     }
 
+    var currentSourceIndex: Int {
+        let i = min(max(currentIndex, 0), sourceIndices.count - 1)
+        let maxIdx = current.sources.count - 1
+        return min(max(sourceIndices[i], 0), max(0, maxIdx))
+    }
+
+    var currentSource: Source? {
+        let sources = current.sources
+        return sources.isEmpty ? nil : sources[currentSourceIndex]
+    }
+
     init() {
-        // 防止记忆的台索引越界
         if currentIndex < 0 || currentIndex >= stations.count { currentIndex = 0 }
+        for i in 0..<sourceIndices.count {
+            let maxIdx = stations[i].sources.count - 1
+            if sourceIndices[i] < 0 || sourceIndices[i] > maxIdx { sourceIndices[i] = 0 }
+        }
         setupRemoteCommands()
         setupWakeObserver()
         refreshLaunchStatus()
@@ -69,9 +104,7 @@ final class RadioEngine: ObservableObject {
     // MARK: - 播放控制
     func toggle() { isPlaying ? pause() : play() }
 
-    func play() {
-        connect(to: current)
-    }
+    func play() { connect() }
 
     func pause() {
         cancelRetry()
@@ -85,14 +118,25 @@ final class RadioEngine: ObservableObject {
     func select(_ index: Int) {
         guard index != currentIndex else { return }
         currentIndex = index
-        if isPlaying { connect(to: current) } else { statusText = "已选择 \(current.name)" }
+        if isPlaying { connect() } else {
+            statusText = "已选择 \(current.name) · 音源\(currentSourceIndex + 1)"
+        }
     }
 
-    private func connect(to station: Station) {
+    /// 切换音源（按台记忆）
+    func selectSource(_ index: Int) {
+        guard index != currentSourceIndex else { return }
+        sourceIndices[currentIndex] = index
+        UserDefaults.standard.set(index, forKey: "source_index_\(currentIndex)")
+        statusText = "已切换音源\(index + 1)，正在连接…"
+        if isPlaying { connect() }
+    }
+
+    private func connect() {
         cancelRetry()
         teardownPlayer()
 
-        guard let url = URL(string: station.url) else {
+        guard let source = currentSource, let url = URL(string: source.url) else {
             statusText = "地址无效"
             return
         }
@@ -107,7 +151,7 @@ final class RadioEngine: ObservableObject {
         p.play()
         isPlaying = true
         isBuffering = true
-        statusText = "连接中… \(station.name)"
+        statusText = "连接中… \(current.name) 音源\(currentSourceIndex + 1)"
         updateNowPlaying(rate: 1)
     }
 
@@ -126,7 +170,7 @@ final class RadioEngine: ObservableObject {
                 case .readyToPlay:
                     self.retryCount = 0
                     self.isBuffering = false
-                    self.statusText = "正在播放 · \(self.current.spec)"
+                    self.statusText = "正在播放 · 音源\(self.currentSourceIndex + 1) \(self.currentSource?.name ?? "")"
                     self.updateNowPlaying(rate: 1)
                 case .failed:
                     self.isBuffering = false
@@ -145,7 +189,7 @@ final class RadioEngine: ObservableObject {
                 case .playing:
                     self.isBuffering = false
                     self.isPlaying = true
-                    self.statusText = "正在播放 · \(self.current.spec)"
+                    self.statusText = "正在播放 · 音源\(self.currentSourceIndex + 1) \(self.currentSource?.name ?? "")"
                     self.updateNowPlaying(rate: 1)
                 case .waitingToPlayAtSpecifiedRate:
                     self.isBuffering = true
@@ -173,21 +217,20 @@ final class RadioEngine: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let self, self.isPlaying else { return }
-                self.connect(to: self.current)
+                self.connect()
             }
         }
         retryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    // 直播卡住 12 秒无进展则重连
     private func scheduleStallCheck() {
         stallWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let self, self.isPlaying, self.isBuffering else { return }
                 self.statusText = "卡住了，重连中…"
-                self.connect(to: self.current)
+                self.connect()
             }
         }
         stallWork = work
@@ -228,7 +271,7 @@ final class RadioEngine: ObservableObject {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: current.name,
             MPMediaItemPropertyArtist: "私人电台",
-            MPMediaItemPropertyAlbumTitle: current.spec,
+            MPMediaItemPropertyAlbumTitle: currentSource?.spec ?? "",
             MPNowPlayingInfoPropertyPlaybackRate: NSNumber(value: rate),
             MPNowPlayingInfoPropertyDefaultPlaybackRate: NSNumber(value: 1.0),
         ]
@@ -245,7 +288,7 @@ final class RadioEngine: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isPlaying else { return }
-                self.connect(to: self.current)
+                self.connect()
             }
         }
     }
@@ -268,7 +311,6 @@ final class RadioEngine: ObservableObject {
             if on { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
             launchAtLogin = on
-            // 登录项启动 App 时自动开播
             UserDefaults.standard.set(on, forKey: "autoplayOnLaunch")
             statusText = on ? "已开启开机自播" : "已关闭开机自播"
         } catch {
