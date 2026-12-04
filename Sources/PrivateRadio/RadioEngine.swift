@@ -22,8 +22,8 @@ struct Station: Identifiable, Equatable {
 
     static let all: [Station] = [
         Station(id: 0, name: "清晨音乐台", sub: "晨间轻音乐", sources: [
+            Source(name: "蜻蜓 MP3 直推", url: "https://lhttp.qingting.fm/live/4915/64k.mp3", spec: "★默认 · MP3 64k / 48kHz · 无 SBR"),
             Source(name: "蜻蜓 HLS", url: "https://ls.qingting.fm/live/4915.m3u8", spec: "原线路 · HE-AAC 65k → 48kHz"),
-            Source(name: "蜻蜓 MP3 直推", url: "https://lhttp.qingting.fm/live/4915/64k.mp3", spec: "MP3 64k / 48kHz · 无 SBR"),
             Source(name: "喜马拉雅 AAC", url: "https://live.xmcdn.com/live/1011/64.m3u8", spec: "另一路 · HE-AAC 65k → 44.1kHz"),
             Source(name: "喜马拉雅 TS", url: "https://live.ximalaya.com/radio-first-page-app/live/1011/64.m3u8?transcode=ts", spec: "封装不同 · HE-AAC 65k → 44.1kHz"),
             Source(name: "蜻蜓 HLS (TS)", url: "https://ls.qingting.fm/live/4915/64k.m3u8", spec: "另一种分片 · HE-AAC 69k → 48kHz"),
@@ -86,6 +86,11 @@ final class RadioEngine: ObservableObject {
 
     init() {
         if currentIndex < 0 || currentIndex >= stations.count { currentIndex = 0 }
+        // v1.2 一次性迁移：清晨台默认源改为 MP3 直推(索引0)，避免老偏好仍指向 HLS
+        if !UserDefaults.standard.bool(forKey: "src_migrated_350") {
+            sourceIndices[0] = 0
+            UserDefaults.standard.set(true, forKey: "src_migrated_350")
+        }
         for i in 0..<sourceIndices.count {
             let maxIdx = stations[i].sources.count - 1
             if sourceIndices[i] < 0 || sourceIndices[i] > maxIdx { sourceIndices[i] = 0 }
